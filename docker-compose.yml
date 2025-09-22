@@ -1,0 +1,165 @@
+services:
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.6.1
+    container_name: zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    ports: ["2181:2181"]
+    restart: unless-stopped
+
+  kafka:
+    image: confluentinc/cp-kafka:7.6.1
+    container_name: kafka
+    depends_on: [zookeeper]
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+    ports: ["9092:9092","29092:29092"]
+    restart: unless-stopped
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: kafka-ui
+    depends_on: [kafka]
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+      KAFKA_CLUSTERS_0_ZOOKEEPER: zookeeper:2181
+    ports: ["8080:8080"]
+    restart: unless-stopped
+
+  namenode:
+    image: bde2020/hadoop-namenode:2.0.0-hadoop3.2.1-java8
+    container_name: namenode
+    environment:
+      - CLUSTER_NAME=hadoop
+      - CORE_CONF_fs_defaultFS=hdfs://namenode:8020
+      - HDFS_CONF_dfs_permissions_enabled=false
+      - HDFS_CONF_dfs_webhdfs_enabled=true
+    ports: ["9870:9870"]
+    volumes:
+      - hdfs_namenode:/hadoop/dfs/name
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9870"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  datanode:
+    image: bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8
+    container_name: datanode
+    depends_on: [namenode]
+    environment:
+      - CLUSTER_NAME=hadoop
+      - CORE_CONF_fs_defaultFS=hdfs://namenode:8020
+      - HDFS_CONF_dfs_datanode_address=0.0.0.0:9866
+      - HDFS_CONF_dfs_datanode_http_address=0.0.0.0:9864
+      - HDFS_CONF_dfs_namenode_datanode_registration_ip___hostname___check=false
+      - SERVICE_PRECONDITION=namenode:9870
+    ports: ["9864:9864"]
+    volumes:
+      - hdfs_datanode:/hadoop/dfs/data
+    restart: unless-stopped
+
+  spark-master:
+    image: bitnami/spark:3.5.1
+    container_name: spark-master
+    environment:
+      - SPARK_MODE=master
+      - PYSPARK_PYTHON=/opt/bitnami/python/bin/python3
+      - PYSPARK_DRIVER_PYTHON=/opt/bitnami/python/bin/python3
+    ports: ["7077:7077","8081:8080"]
+    depends_on: [kafka]
+    restart: unless-stopped
+
+  spark-worker:
+    image: bitnami/spark:3.5.1
+    container_name: spark-worker
+    environment:
+      - SPARK_MODE=worker
+      - SPARK_MASTER_URL=spark://spark-master:7077
+      - PYSPARK_PYTHON=/opt/bitnami/python/bin/python3
+      - PYSPARK_DRIVER_PYTHON=/opt/bitnami/python/bin/python3
+    depends_on: [spark-master]
+    restart: unless-stopped
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile.app
+    container_name: app
+    working_dir: /app
+    volumes:
+      - ./app:/app
+      - ./scripts:/scripts
+    environment:
+      - KAFKA_BROKER=${KAFKA_BROKER}
+      - TOPIC_RAW=${TOPIC_RAW}
+      - TOPIC_TRANSFORMED=${TOPIC_TRANSFORMED}
+      - HDFS_NAMENODE=${HDFS_NAMENODE}
+      - HDFS_BASE_PATH=${HDFS_BASE_PATH}
+      - HDFS_USER=${HDFS_USER}
+      - OPEN_METEO_BASE=${OPEN_METEO_BASE}
+      - OPEN_METEO_GEOCODE=${OPEN_METEO_GEOCODE}
+    depends_on: [kafka, namenode]
+    restart: unless-stopped
+
+  streamlit:
+    build:
+      context: .
+      dockerfile: Dockerfile.streamlit
+    container_name: streamlit
+    working_dir: /app
+    volumes:
+      - ./streamlit:/app
+    ports: ["8501:8501"]
+    environment:
+      - HDFS_NAMENODE=${HDFS_NAMENODE}
+      - HDFS_BASE_PATH=${HDFS_BASE_PATH}
+      - HDFS_USER=${HDFS_USER}
+    depends_on: [namenode]
+    restart: unless-stopped
+
+  spark-transform:
+    image: bitnami/spark:3.5.1
+    container_name: spark-transform
+    depends_on: [spark-master, kafka]
+    volumes: ["./spark:/opt/jobs"]
+    command: [
+      "bash","-lc",
+      "/opt/bitnami/spark/bin/spark-submit \
+       --master spark://spark-master:7077 \
+       --conf spark.pyspark.python=/opt/bitnami/python/bin/python3 \
+       --conf spark.pyspark.driver.python=/opt/bitnami/python/bin/python3 \
+       --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.1 \
+       /opt/jobs/spark_transform.py"
+    ]
+    restart: unless-stopped
+
+  spark-aggregates:
+    image: bitnami/spark:3.5.1
+    container_name: spark-aggregates
+    depends_on: [spark-master, kafka]
+    volumes: ["./spark:/opt/jobs"]
+    command: [
+      "bash","-lc",
+      "/opt/bitnami/spark/bin/spark-submit \
+       --master spark://spark-master:7077 \
+       --conf spark.pyspark.python=/opt/bitnami/python/bin/python3 \
+       --conf spark.pyspark.driver.python=/opt/bitnami/python/bin/python3 \
+       --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.1 \
+       /opt/jobs/spark_aggregates.py"
+    ]
+    restart: unless-stopped
+
+volumes:
+  hdfs_namenode:
+  hdfs_datanode:
